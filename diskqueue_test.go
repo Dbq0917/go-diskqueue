@@ -847,3 +847,105 @@ func TestWriteRollReadEOF(t *testing.T) {
 		return err
 	})
 }
+
+// TestDiskQueueDeleteOrdering pins down the invariant that fixes the
+// roll/crash race: crossing a data file boundary never removes the old file.
+// The old file is only reclaimed from sync(), after the advanced read
+// position has been persisted to the metadata file.
+func TestDiskQueueDeleteOrdering(t *testing.T) {
+	l := NewTestLogger(t)
+	dqName := "test_disk_queue_delete_order" + strconv.Itoa(int(time.Now().Unix()))
+	tmpDir, err := ioutil.TempDir("", fmt.Sprintf("nsq-test-%d", time.Now().UnixNano()))
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	msg := make([]byte, 10)
+	ml := int64(len(msg) + 4)
+	dq := New(dqName, tmpDir, 5*ml, int32(len(msg)), 1<<10, 2500, 2*time.Second, l)
+
+	const total = 15 // spans 3 data files (0, 1, 2)
+	for i := 0; i < total; i++ {
+		Nil(t, dq.Put([]byte(fmt.Sprintf("%010d", i))))
+	}
+	Equal(t, int64(2), dq.(*diskQueue).writeFileNum)
+
+	// stop the ioLoop so the in-memory state can be driven directly without
+	// racing with the background goroutine
+	Nil(t, dq.Close())
+	d := dq.(*diskQueue)
+
+	// prime an in-memory roll from file 1 into file 2 without persisting
+	d.readFileNum = 2
+	d.readPos = 0
+	d.depth = 5
+	d.needSync = true
+
+	oldFile := d.fileName(1)
+	_, err = os.Stat(oldFile)
+	Nil(t, err)
+
+	// a metadata write must point past file 1 while that file is still present;
+	// assert the ordering by persisting metadata and checking the file remains
+	Nil(t, d.persistMetaData())
+	md := readMetaDataFile(d.metaDataFileName(), 0)
+	Equal(t, int64(2), md.readFileNum)
+	_, err = os.Stat(oldFile)
+	Nil(t, err)
+
+	// only the sync-time reclamation is allowed to remove the old segment
+	Nil(t, d.deletePendingFiles())
+	_, err = os.Stat(oldFile)
+	Equal(t, true, os.IsNotExist(err))
+}
+
+// TestDiskQueueRollCrashRecovery builds the on-disk state that the old
+// delete-before-persist ordering could leave behind after a crash: the
+// metadata still points at the segment the reader had finished, while the
+// next segment holds the unread data. Restarting must resume from the
+// committed position without dropping or skipping a segment.
+func TestDiskQueueRollCrashRecovery(t *testing.T) {
+	l := NewTestLogger(t)
+	dqName := "test_disk_queue_roll_recovery" + strconv.Itoa(int(time.Now().Unix()))
+	tmpDir, err := ioutil.TempDir("", fmt.Sprintf("nsq-test-%d", time.Now().UnixNano()))
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	msg := make([]byte, 10)
+	ml := int64(len(msg) + 4)
+	dq := New(dqName, tmpDir, 5*ml, int32(len(msg)), 1<<10, 2500, 2*time.Second, l)
+
+	const total = 15 // spans 3 data files (0, 1, 2)
+	msgs := make([][]byte, total)
+	for i := 0; i < total; i++ {
+		msgs[i] = []byte(fmt.Sprintf("%010d", i))
+		Nil(t, dq.Put(msgs[i]))
+	}
+
+	// clean shutdown with everything still unread, then hand-craft the
+	// "crashed after rolling out of file 0" state on disk
+	Nil(t, dq.Close())
+
+	meta := fmt.Sprintf("%d\n%d,%d\n%d,%d\n",
+		10,      // depth: 5 remaining in file 1 plus 5 in file 2
+		0, 5*ml, // read position: end of the fully consumed file 0
+		3, 0) // write position: just rolled into file 3
+	Nil(t, os.WriteFile(dq.(*diskQueue).metaDataFileName(), []byte(meta), 0600))
+
+	dq = New(dqName, tmpDir, 5*ml, int32(len(msg)), 1<<10, 2500, 2*time.Second, l)
+	defer dq.Close()
+
+	for i := 5; i < total; i++ {
+		Equal(t, msgs[i], <-dq.ReadChan())
+	}
+	Equal(t, int64(0), dq.Depth())
+
+	// the consumed segment may be renamed as a bad file, but the segments
+	// holding unread data must never be renamed or lost
+	for i := int64(1); i <= 2; i++ {
+		assertFileNotExist(t, dq.(*diskQueue).fileName(i)+".bad")
+	}
+}

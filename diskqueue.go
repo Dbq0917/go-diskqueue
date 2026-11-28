@@ -455,8 +455,41 @@ func (d *diskQueue) sync() error {
 		return err
 	}
 
+	// the new read position is now durable in the metadata, so it is safe
+	// to reclaim any data files that the reader has moved past
+	err = d.deletePendingFiles()
+	if err != nil {
+		// keep needSync set so the deletion is retried on the next iteration;
+		// the metadata is already ahead of the leftover files, so a crash in
+		// the meantime is harmless (the files are simply reclaimed later)
+		d.needSync = true
+		return err
+	}
+
 	d.needSync = false
 	return nil
+}
+
+// deletePendingFiles removes every data file the reader has already advanced
+// past. It must only run after the read position has been persisted to the
+// metadata file, so that a crash can never leave metadata pointing at a file
+// that no longer exists on disk.
+func (d *diskQueue) deletePendingFiles() error {
+	var err error
+	for i := d.readFileNum - 1; i >= 0; i-- {
+		fn := d.fileName(i)
+		innerErr := os.Remove(fn)
+		if innerErr != nil {
+			if os.IsNotExist(innerErr) {
+				continue
+			}
+			d.logf(ERROR, "DISKQUEUE(%s) failed to Remove(%s) - %s", d.name, fn, innerErr)
+			if err == nil {
+				err = innerErr
+			}
+		}
+	}
+	return err
 }
 
 // retrieveMetaData initializes state from the filesystem
@@ -592,16 +625,11 @@ func (d *diskQueue) moveForward() {
 	d.readPos = d.nextReadPos
 	d.depth -= 1
 
-	// see if we need to clean up the old file
+	// see if the reader has moved into a new file
 	if oldReadFileNum != d.nextReadFileNum {
-		// sync every time we start reading from a new file
+		// schedule a sync so the new read position lands in the metadata
+		// before the old file is reclaimed in deletePendingFiles()
 		d.needSync = true
-
-		fn := d.fileName(oldReadFileNum)
-		err := os.Remove(fn)
-		if err != nil {
-			d.logf(ERROR, "DISKQUEUE(%s) failed to Remove(%s) - %s", d.name, fn, err)
-		}
 	}
 
 	d.checkTailCorruption(d.depth)
